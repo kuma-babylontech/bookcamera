@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>所蔵管理（ISBNバーコード読み取り）</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Quagga.js CDN -->
+  <script src="https://unpkg.com/quagga@0.12.1/dist/quagga.min.js"></script>
+  <style>
+    /* カメラ領域は小さめ + ガイドライン */
+    #camera-container { position: relative; }
+    #camera-overlay {
+      position:absolute; inset:0; pointer-events:none;
+      display:flex; align-items:center; justify-content:center;
+    }
+    #camera-overlay::after{
+      content:""; width:90%; height:2px; background:rgba(239,68,68,.8); /* red-500 */
+      box-shadow: 0 0 6px rgba(239,68,68,.7);
+    }
+    /* Quagga draws canvas inside target; keep it responsive */
+    #camera {
+      width: 100%;
+      height: auto;
+      max-height: 220px; /* 小さめ */
+      overflow: hidden;
+      border-radius: 0.75rem;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div class="max-w-4xl mx-auto p-4 md:p-6">
+    <header class="mb-6">
+      <h1 class="text-2xl md:text-3xl font-bold tracking-tight">所蔵管理アプリ（ISBNバーコード対応）</h1>
+      <p class="text-slate-600 mt-1 text-sm md:text-base">
+        カメラを起動して本のバーコード（EAN-13 / ISBN-13）を読み取ると、タイトル・著者を自動取得して登録します。
+      </p>
+    </header>
+
+    <!-- 操作パネル -->
+    <section class="mb-4">
+      <div class="flex flex-wrap gap-2">
+        <button id="btn-start" class="px-4 py-2 rounded-xl bg-emerald-600 text-white font-semibold hover:bg-emerald-700 transition disabled:opacity-50 disabled:cursor-not-allowed">
+          カメラを起動
+        </button>
+        <button id="btn-stop" class="px-4 py-2 rounded-xl bg-slate-700 text-white font-semibold hover:bg-slate-800 transition disabled:opacity-50 disabled:cursor-not-allowed">
+          カメラをオフ
+        </button>
+        <span id="status" class="px-3 py-2 rounded-xl bg-slate-200 text-slate-700 text-sm"></span>
+      </div>
+    </section>
+
+    <!-- カメラプレビュー（小さめ） -->
+    <section id="camera-section" class="mb-6">
+      <div id="camera-container" class="bg-black/80 rounded-xl shadow-inner">
+        <div id="camera"></div>
+        <div id="camera-overlay" aria-hidden="true"></div>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">
+        ※ ISBN-13（先頭978/979）のバーコードを対象。ピントが合うように端末を少し離して横向きにかざすと精度が上がります。
+      </p>
+    </section>
+
+    <!-- 直近スキャン結果 -->
+    <section class="mb-6">
+      <div class="p-4 rounded-xl bg-white shadow">
+        <h2 class="text-lg font-semibold mb-2">直近の読み取り</h2>
+        <div id="last-read" class="text-sm text-slate-600">—</div>
+      </div>
+    </section>
+
+    <!-- 登録済み書籍リスト -->
+    <section>
+      <div class="flex items-baseline justify-between mb-2">
+        <h2 class="text-xl font-bold">登録一覧</h2>
+        <div class="text-sm text-slate-600">件数: <span id="count">0</span></div>
+      </div>
+      <ul id="book-list" class="space-y-3"></ul>
+    </section>
+  </div>
+
+  <template id="book-item-tpl">
+    <li class="bg-white rounded-xl shadow p-4 flex flex-col gap-2">
+      <div class="flex items-start justify-between gap-4">
+        <div class="min-w-0">
+          <div class="font-semibold text-slate-900 line-clamp-2 title"></div>
+          <div class="text-sm text-slate-600 mt-0.5 author"></div>
+          <div class="text-xs text-slate-500 mt-1 isbn"></div>
+        </div>
+        <button class="shrink-0 px-3 py-1.5 rounded-lg bg-red-600 text-white text-sm font-semibold hover:bg-red-700 delete-btn">
+          削除
+        </button>
+      </div>
+      <div class="text-xs text-slate-400 ts"></div>
+    </li>
+  </template>
+
+  <script>
+    // --- ユーティリティ ---
+    const $ = (sel, root=document) => root.querySelector(sel);
+    const $$ = (sel, root=document) => Array.from(root.querySelectorAll(sel));
+
+    const STORAGE_KEY = "isbn_book_inventory_v1";
+
+    function loadBooks(){
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        // ts降順で返す
+        return arr.sort((a,b)=> (b.ts||0) - (a.ts||0));
+      } catch(e){
+        console.warn("Failed to parse storage", e);
+        return [];
+      }
+    }
+    function saveBooks(list){
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    }
+    function formatTs(ts){
+      const d = new Date(ts);
+      const y = d.getFullYear();
+      const m = String(d.getMonth()+1).padStart(2, "0");
+      const da = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${y}-${m}-${da} ${hh}:${mm}`;
+    }
+    function onlyDigits(s){ return (s||"").replace(/\D/g,""); }
+
+    // EAN-13 妥当性（チェックデジット）
+    function isValidEAN13(code){
+      if(!/^\d{13}$/.test(code)) return false;
+      const digits = code.split("").map(n=>parseInt(n,10));
+      const check = digits.pop();
+      const sum = digits.reduce((acc, d, i)=> acc + d * ( (i%2===0) ? 1 : 3 ), 0);
+      const calc = (10 - (sum % 10)) % 10;
+      return calc === check;
+    }
+
+    function isLikelyISBN13(ean){
+      return isValidEAN13(ean) && (ean.startsWith("978") || ean.startsWith("979"));
+    }
+
+    // --- 書誌情報取得: Open Library → Google Books フォールバック ---
+    async function fetchBookInfoByISBN13(isbn13){
+      // Open Library (jscmd=data)
+      try {
+        const url1 = `https://openlibrary.org/api/books?bibkeys=ISBN:${isbn13}&format=json&jscmd=data`;
+        const res1 = await fetch(url1);
+        if(res1.ok){
+          const data = await res1.json();
+          const key = `ISBN:${isbn13}`;
+          if(data && data[key]){
+            const title = data[key].title || "";
+            const authors = (data[key].authors || []).map(a=>a.name).filter(Boolean);
+            if(title){
+              return { title, authors };
+            }
+          }
+        }
+      } catch(e){ console.warn("Open Library failed", e); }
+
+      // Google Books
+      try {
+        const url2 = `https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn13}`;
+        const res2 = await fetch(url2);
+        if(res2.ok){
+          const data = await res2.json();
+          if(data.totalItems > 0){
+            const vol = data.items[0].volumeInfo || {};
+            const title = vol.title || "";
+            const authors = vol.authors || [];
+            if(title){
+              return { title, authors };
+            }
+          }
+        }
+      } catch(e){ console.warn("Google Books failed", e); }
+
+      // 取得できない場合はタイトル空、著者空で返す
+      return { title: "", authors: [] };
+    }
+
+    // --- レンダリング ---
+    function renderList(){
+      const list = loadBooks();
+      const ul = $("#book-list");
+      ul.innerHTML = "";
+      $("#count").textContent = String(list.length);
+
+      const tpl = $("#book-item-tpl");
+      for(const item of list){
+        const node = tpl.content.cloneNode(true);
+        $(".title", node).textContent = item.title || "(タイトル不明)";
+        $(".author", node).textContent = item.authors?.length ? item.authors.join(", ") : "(著者不明)";
+        $(".isbn", node).textContent = `ISBN: ${item.isbn}`;
+        $(".ts", node).textContent = `登録日時: ${formatTs(item.ts)}`;
+        const li = $("li", node);
+        const delBtn = $(".delete-btn", node);
+        delBtn.addEventListener("click", () => {
+          if(confirm(`「${item.title || item.isbn}」を削除しますか？`)){
+            const cur = loadBooks().filter(b => b.isbn !== item.isbn);
+            saveBooks(cur);
+            renderList();
+          }
+        });
+        ul.appendChild(li);
+      }
+    }
+
+    function toast(msg, type="info"){
+      const el = $("#status");
+      el.textContent = msg;
+      el.className = "px-3 py-2 rounded-xl text-sm " + (type==="error"
+        ? "bg-red-100 text-red-700"
+        : type==="ok"
+          ? "bg-emerald-100 text-emerald-700"
+          : "bg-slate-200 text-slate-700");
+      // 5秒でフェード
+      setTimeout(()=>{ el.textContent=""; el.className="px-3 py-2 rounded-xl bg-slate-200 text-slate-700 text-sm"; }, 5000);
+    }
+
+    // --- 登録（重複は最新化＆最上段移動） ---
+    async function registerByISBN13(rawIsbn){
+      const isbn = onlyDigits(rawIsbn);
+      if(!isLikelyISBN13(isbn)){
+        toast("ISBN-13ではありません（978/979で始まる13桁を想定）", "error");
+        return;
+      }
+
+      $("#last-read").textContent = `ISBN: ${isbn} を検索中...`;
+      let meta = await fetchBookInfoByISBN13(isbn);
+      // タイトル等が取れなくても登録は可能（後で編集拡張するならここ）
+      const now = Date.now();
+
+      // 重複排除（存在すれば更新・先頭へ）
+      let list = loadBooks();
+      const idx = list.findIndex(b => b.isbn === isbn);
+      const item = {
+        isbn,
+        title: meta.title || "",
+        authors: meta.authors || [],
+        ts: now
+      };
+      if(idx >= 0){
+        // 既存を更新し先頭へ
+        const existing = list[idx];
+        const merged = { ...existing, ...item }; // 取得できたタイトル/著者で上書き
+        list.splice(idx, 1);
+        list.unshift(merged);
+        toast("既存の登録を最新に更新しました。", "ok");
+      }else{
+        list.unshift(item);
+        toast("新規登録しました。", "ok");
+      }
+      saveBooks(list);
+      renderList();
+
+      // 直近表示
+      $("#last-read").innerHTML =
+        `<span class="font-semibold text-slate-900">ISBN:</span> ${isbn}<br>
+         <span class="font-semibold">タイトル:</span> ${item.title || "(不明)"}<br>
+         <span class="font-semibold">著者:</span> ${item.authors.length? item.authors.join(", ") : "(不明)"}`;
+    }
+
+    // --- Quagga（カメラ）制御 ---
+    let quaggaRunning = false;
+    let lastDetectedISBN = "";
+    let lastDetectedAt = 0;
+
+    async function startCamera(){
+      if(quaggaRunning) return;
+      // 端末カメラ利用可否チェック（HTTPS必須）
+      const hasMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+      if(!hasMedia){
+        toast("この環境ではカメラが使用できません（HTTPSでのアクセスを推奨）", "error");
+        return;
+      }
+
+      const constraints = {
+        facingMode: "environment" // 背面カメラ優先
+      };
+
+      try{
+        await new Promise((resolve, reject)=>{
+          Quagga.init({
+            inputStream: {
+              type: "LiveStream",
+              constraints,
+              target: document.querySelector("#camera"),
+              area: { // 読み取り領域を中央寄りに
+                top: "20%", right: "5%", left: "5%", bottom: "20%"
+              }
+            },
+            decoder: {
+              readers: ["ean_reader"], // ISBN-13はEAN-13
+              multiple: false
+            },
+            locator: { patchSize: "medium", halfSample: true },
+            numOfWorkers: navigator.hardwareConcurrency ? Math.max(1, navigator.hardwareConcurrency - 1) : 2,
+            frequency: 10
+          }, (err)=>{
+            if(err) return reject(err);
+            Quagga.start();
+            quaggaRunning = true;
+            resolve();
+          });
+        });
+
+        // 検出イベント
+        Quagga.offDetected(handleDetected); // 念のため
+        Quagga.onDetected(handleDetected);
+
+        toast("カメラ起動しました。バーコードをかざしてください。", "ok");
+      }catch(e){
+        console.error(e);
+        toast("カメラ起動に失敗しました。権限やHTTPSをご確認ください。", "error");
+      }
+    }
+
+    function stopCamera(){
+      if(!quaggaRunning) return;
+      Quagga.offDetected(handleDetected);
+      Quagga.stop();
+      // Quaggaが生成したcanvasなどをクリア
+      const cam = $("#camera");
+      cam.innerHTML = "";
+      quaggaRunning = false;
+      toast("カメラをオフにしました。");
+    }
+
+    function handleDetected(result){
+      try{
+        const code = result?.codeResult?.code || "";
+        const ean = onlyDigits(code);
+        const now = Date.now();
+
+        // 978/979のEAN-13のみ、連発防止のスロットル（同一ISBNは2.5秒抑止）
+        if(!isLikelyISBN13(ean)) return;
+        if(ean === lastDetectedISBN && (now - lastDetectedAt) < 2500) return;
+
+        lastDetectedISBN = ean;
+        lastDetectedAt = now;
+
+        // 登録へ
+        registerByISBN13(ean);
+      }catch(e){
+        console.warn("onDetected error", e);
+      }
+    }
+
+    // --- 初期化 ---
+    document.addEventListener("DOMContentLoaded", ()=>{
+      renderList();
+
+      $("#btn-start").addEventListener("click", startCamera);
+      $("#btn-stop").addEventListener("click", stopCamera);
+
+      // ページ離脱時はカメラ停止（モバイルでの負荷対策）
+      window.addEventListener("pagehide", stopCamera);
+      window.addEventListener("beforeunload", stopCamera);
+    });
+  </script>
+</body>
+</html>
