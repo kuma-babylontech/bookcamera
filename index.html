@@ -3,27 +3,25 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>所蔵管理（ISBNバーコード読み取り）</title>
+  <title>所蔵管理（ISBNバーコード ＋ CSV入出力）</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- Quagga.js CDN -->
   <script src="https://unpkg.com/quagga@0.12.1/dist/quagga.min.js"></script>
   <style>
-    /* カメラ領域は小さめ + ガイドライン */
     #camera-container { position: relative; }
     #camera-overlay {
       position:absolute; inset:0; pointer-events:none;
       display:flex; align-items:center; justify-content:center;
     }
     #camera-overlay::after{
-      content:""; width:90%; height:2px; background:rgba(239,68,68,.8); /* red-500 */
+      content:""; width:90%; height:2px; background:rgba(239,68,68,.8);
       box-shadow: 0 0 6px rgba(239,68,68,.7);
     }
-    /* Quagga draws canvas inside target; keep it responsive */
     #camera {
       width: 100%;
       height: auto;
-      max-height: 220px; /* 小さめ */
+      max-height: 220px;
       overflow: hidden;
       border-radius: 0.75rem;
     }
@@ -34,7 +32,7 @@
     <header class="mb-6">
       <h1 class="text-2xl md:text-3xl font-bold tracking-tight">所蔵管理アプリ（ISBNバーコード対応）</h1>
       <p class="text-slate-600 mt-1 text-sm md:text-base">
-        カメラを起動して本のバーコード（EAN-13 / ISBN-13）を読み取ると、タイトル・著者を自動取得して登録します。
+        カメラでISBN-13を読み取り、タイトル・著者を取得して登録。CSVエクスポート／インポート対応。
       </p>
     </header>
 
@@ -47,8 +45,20 @@
         <button id="btn-stop" class="px-4 py-2 rounded-xl bg-slate-700 text-white font-semibold hover:bg-slate-800 transition disabled:opacity-50 disabled:cursor-not-allowed">
           カメラをオフ
         </button>
+
+        <!-- CSV export/import buttons -->
+        <button id="btn-export" class="px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold hover:bg-blue-700 transition">
+          CSVエクスポート
+        </button>
+        <label for="csv-file" class="px-4 py-2 rounded-xl bg-indigo-600 text-white font-semibold hover:bg-indigo-700 transition cursor-pointer">
+          CSVインポート
+        </label>
+        <input id="csv-file" type="file" accept=".csv,text/csv" class="hidden" />
         <span id="status" class="px-3 py-2 rounded-xl bg-slate-200 text-slate-700 text-sm"></span>
       </div>
+      <p class="text-xs text-slate-500 mt-2">
+        CSVのヘッダー例：<code>isbn,title,authors,ts</code>（authorsは「; 」区切り、tsはミリ秒のUNIX時刻）
+      </p>
     </section>
 
     <!-- カメラプレビュー（小さめ） -->
@@ -107,7 +117,6 @@
       try {
         const raw = localStorage.getItem(STORAGE_KEY);
         const arr = raw ? JSON.parse(raw) : [];
-        // ts降順で返す
         return arr.sort((a,b)=> (b.ts||0) - (a.ts||0));
       } catch(e){
         console.warn("Failed to parse storage", e);
@@ -118,7 +127,8 @@
       localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
     }
     function formatTs(ts){
-      const d = new Date(ts);
+      const d = new Date(Number(ts));
+      if (isNaN(d.getTime())) return "(時刻不明)";
       const y = d.getFullYear();
       const m = String(d.getMonth()+1).padStart(2, "0");
       const da = String(d.getDate()).padStart(2, "0");
@@ -128,7 +138,7 @@
     }
     function onlyDigits(s){ return (s||"").replace(/\D/g,""); }
 
-    // EAN-13 妥当性（チェックデジット）
+    // EAN-13 妥当性
     function isValidEAN13(code){
       if(!/^\d{13}$/.test(code)) return false;
       const digits = code.split("").map(n=>parseInt(n,10));
@@ -137,14 +147,12 @@
       const calc = (10 - (sum % 10)) % 10;
       return calc === check;
     }
-
     function isLikelyISBN13(ean){
       return isValidEAN13(ean) && (ean.startsWith("978") || ean.startsWith("979"));
     }
 
-    // --- 書誌情報取得: Open Library → Google Books フォールバック ---
+    // --- 書誌情報取得: Open Library → Google Books ---
     async function fetchBookInfoByISBN13(isbn13){
-      // Open Library (jscmd=data)
       try {
         const url1 = `https://openlibrary.org/api/books?bibkeys=ISBN:${isbn13}&format=json&jscmd=data`;
         const res1 = await fetch(url1);
@@ -161,7 +169,6 @@
         }
       } catch(e){ console.warn("Open Library failed", e); }
 
-      // Google Books
       try {
         const url2 = `https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn13}`;
         const res2 = await fetch(url2);
@@ -178,7 +185,6 @@
         }
       } catch(e){ console.warn("Google Books failed", e); }
 
-      // 取得できない場合はタイトル空、著者空で返す
       return { title: "", authors: [] };
     }
 
@@ -193,7 +199,7 @@
       for(const item of list){
         const node = tpl.content.cloneNode(true);
         $(".title", node).textContent = item.title || "(タイトル不明)";
-        $(".author", node).textContent = item.authors?.length ? item.authors.join(", ") : "(著者不明)";
+        $(".author", node).textContent = item.authors?.length ? item.authors.join("; ") : "(著者不明)";
         $(".isbn", node).textContent = `ISBN: ${item.isbn}`;
         $(".ts", node).textContent = `登録日時: ${formatTs(item.ts)}`;
         const li = $("li", node);
@@ -203,6 +209,7 @@
             const cur = loadBooks().filter(b => b.isbn !== item.isbn);
             saveBooks(cur);
             renderList();
+            toast("削除しました。", "ok");
           }
         });
         ul.appendChild(li);
@@ -217,7 +224,6 @@
         : type==="ok"
           ? "bg-emerald-100 text-emerald-700"
           : "bg-slate-200 text-slate-700");
-      // 5秒でフェード
       setTimeout(()=>{ el.textContent=""; el.className="px-3 py-2 rounded-xl bg-slate-200 text-slate-700 text-sm"; }, 5000);
     }
 
@@ -231,10 +237,8 @@
 
       $("#last-read").textContent = `ISBN: ${isbn} を検索中...`;
       let meta = await fetchBookInfoByISBN13(isbn);
-      // タイトル等が取れなくても登録は可能（後で編集拡張するならここ）
       const now = Date.now();
 
-      // 重複排除（存在すれば更新・先頭へ）
       let list = loadBooks();
       const idx = list.findIndex(b => b.isbn === isbn);
       const item = {
@@ -244,9 +248,8 @@
         ts: now
       };
       if(idx >= 0){
-        // 既存を更新し先頭へ
         const existing = list[idx];
-        const merged = { ...existing, ...item }; // 取得できたタイトル/著者で上書き
+        const merged = { ...existing, ...item };
         list.splice(idx, 1);
         list.unshift(merged);
         toast("既存の登録を最新に更新しました。", "ok");
@@ -257,31 +260,25 @@
       saveBooks(list);
       renderList();
 
-      // 直近表示
       $("#last-read").innerHTML =
         `<span class="font-semibold text-slate-900">ISBN:</span> ${isbn}<br>
          <span class="font-semibold">タイトル:</span> ${item.title || "(不明)"}<br>
-         <span class="font-semibold">著者:</span> ${item.authors.length? item.authors.join(", ") : "(不明)"}`;
+         <span class="font-semibold">著者:</span> ${item.authors.length? item.authors.join("; ") : "(不明)"}`;
     }
 
-    // --- Quagga（カメラ）制御 ---
+    // --- Quagga（カメラ） ---
     let quaggaRunning = false;
     let lastDetectedISBN = "";
     let lastDetectedAt = 0;
 
     async function startCamera(){
       if(quaggaRunning) return;
-      // 端末カメラ利用可否チェック（HTTPS必須）
       const hasMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
       if(!hasMedia){
         toast("この環境ではカメラが使用できません（HTTPSでのアクセスを推奨）", "error");
         return;
       }
-
-      const constraints = {
-        facingMode: "environment" // 背面カメラ優先
-      };
-
+      const constraints = { facingMode: "environment" };
       try{
         await new Promise((resolve, reject)=>{
           Quagga.init({
@@ -289,14 +286,9 @@
               type: "LiveStream",
               constraints,
               target: document.querySelector("#camera"),
-              area: { // 読み取り領域を中央寄りに
-                top: "20%", right: "5%", left: "5%", bottom: "20%"
-              }
+              area: { top: "20%", right: "5%", left: "5%", bottom: "20%" }
             },
-            decoder: {
-              readers: ["ean_reader"], // ISBN-13はEAN-13
-              multiple: false
-            },
+            decoder: { readers: ["ean_reader"], multiple: false },
             locator: { patchSize: "medium", halfSample: true },
             numOfWorkers: navigator.hardwareConcurrency ? Math.max(1, navigator.hardwareConcurrency - 1) : 2,
             frequency: 10
@@ -307,47 +299,196 @@
             resolve();
           });
         });
-
-        // 検出イベント
-        Quagga.offDetected(handleDetected); // 念のため
+        Quagga.offDetected(handleDetected);
         Quagga.onDetected(handleDetected);
-
         toast("カメラ起動しました。バーコードをかざしてください。", "ok");
       }catch(e){
         console.error(e);
         toast("カメラ起動に失敗しました。権限やHTTPSをご確認ください。", "error");
       }
     }
-
     function stopCamera(){
       if(!quaggaRunning) return;
       Quagga.offDetected(handleDetected);
       Quagga.stop();
-      // Quaggaが生成したcanvasなどをクリア
-      const cam = $("#camera");
-      cam.innerHTML = "";
+      $("#camera").innerHTML = "";
       quaggaRunning = false;
       toast("カメラをオフにしました。");
     }
-
     function handleDetected(result){
       try{
         const code = result?.codeResult?.code || "";
         const ean = onlyDigits(code);
         const now = Date.now();
-
-        // 978/979のEAN-13のみ、連発防止のスロットル（同一ISBNは2.5秒抑止）
         if(!isLikelyISBN13(ean)) return;
         if(ean === lastDetectedISBN && (now - lastDetectedAt) < 2500) return;
-
         lastDetectedISBN = ean;
         lastDetectedAt = now;
-
-        // 登録へ
         registerByISBN13(ean);
       }catch(e){
         console.warn("onDetected error", e);
       }
+    }
+
+    // --- CSV エクスポート ---
+    function csvEscape(v){
+      const s = (v ?? "").toString();
+      if (/[",\n]/.test(s)) {
+        return `"${s.replace(/"/g,'""')}"`;
+      }
+      return s;
+    }
+    function toCSV(list){
+      // authorsは「; 」で連結、tsはミリ秒
+      const header = ["isbn","title","authors","ts"];
+      const rows = [header.join(",")];
+      for (const it of list) {
+        const row = [
+          csvEscape(it.isbn),
+          csvEscape(it.title || ""),
+          csvEscape(Array.isArray(it.authors) ? it.authors.join("; ") : ""),
+          csvEscape(it.ts ?? "")
+        ].join(",");
+        rows.push(row);
+      }
+      return rows.join("\n");
+    }
+    function downloadCSV(){
+      const list = loadBooks();
+      const csv = toCSV(list);
+      const blob = new Blob([csv], {type: "text/csv;charset=utf-8;"});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const now = new Date();
+      const pad = n => String(n).padStart(2,"0");
+      const fname = `books_${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}.csv`;
+      a.href = url;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      toast("CSVをエクスポートしました。", "ok");
+    }
+
+    // --- CSV インポート ---
+    function parseCSV(text){
+      // シンプルなRFC4180対応パーサ（ダブルクォート・改行・カンマ対応）
+      const rows = [];
+      let cur = [];
+      let val = "";
+      let inQuotes = false;
+      for (let i=0; i<text.length; i++){
+        const ch = text[i];
+        if (inQuotes){
+          if (ch === '"'){
+            if (text[i+1] === '"'){ val += '"'; i++; }
+            else { inQuotes = false; }
+          } else {
+            val += ch;
+          }
+        } else {
+          if (ch === '"'){ inQuotes = true; }
+          else if (ch === ','){ cur.push(val); val = ""; }
+          else if (ch === '\n'){
+            cur.push(val); val = "";
+            // CRLF考慮：前が\rのときは除去
+            if (cur.length && cur[cur.length-1].endsWith('\r')){
+              cur[cur.length-1] = cur[cur.length-1].slice(0,-1);
+            }
+            rows.push(cur); cur = [];
+          } else {
+            val += ch;
+          }
+        }
+      }
+      // 末尾セル
+      cur.push(val);
+      // 末尾行末のCR除去
+      if (cur.length && cur[cur.length-1].endsWith('\r')){
+        cur[cur.length-1] = cur[cur.length-1].slice(0,-1);
+      }
+      // 空行削除
+      const filtered = rows.concat([cur]).filter(r => !(r.length===1 && r[0]===""));
+      return filtered;
+    }
+
+    function normalizeHeader(h){
+      return (h||"").toString().trim().toLowerCase();
+    }
+
+    function importCSVText(text){
+      const table = parseCSV(text);
+      if (!table.length){ toast("CSVが空です。", "error"); return; }
+
+      let header = table[0].map(normalizeHeader);
+      let dataStartIdx = 1;
+
+      // ヘッダー検出（最初の行が13桁ISBNならヘッダー無しとみなす）
+      const firstRow = table[0];
+      const firstIsbnDigits = onlyDigits(firstRow[0] || "");
+      if (/^\d{13}$/.test(firstIsbnDigits)) {
+        // 想定順: isbn,title,authors,ts
+        header = ["isbn","title","authors","ts"];
+        dataStartIdx = 0;
+      }
+
+      const colIdx = {
+        isbn: header.indexOf("isbn"),
+        title: header.indexOf("title"),
+        authors: header.indexOf("authors"),
+        ts: header.indexOf("ts")
+      };
+      if (colIdx.isbn === -1){
+        toast("ヘッダーに isbn 列が見つかりません。", "error");
+        return;
+      }
+
+      let list = loadBooks();
+      let newCount = 0;
+      let updatedCount = 0;
+      for (let r = dataStartIdx; r < table.length; r++){
+        const row = table[r];
+        const rawIsbn = (row[colIdx.isbn] ?? "").trim();
+        const isbn = onlyDigits(rawIsbn);
+        if (!isLikelyISBN13(isbn)) continue;
+
+        const title = colIdx.title >= 0 ? (row[colIdx.title] ?? "").trim() : "";
+        const authorsRaw = colIdx.authors >= 0 ? (row[colIdx.authors] ?? "").trim() : "";
+        const authors = authorsRaw ? authorsRaw.split(/\s*;\s*/).filter(Boolean) : [];
+        let ts = undefined;
+        if (colIdx.ts >= 0) {
+          const n = Number((row[colIdx.ts] ?? "").trim());
+          if (!Number.isNaN(n) && n > 0) ts = n;
+        }
+        if (ts == null) ts = Date.now(); // 無ければ現在時刻
+
+        const idx = list.findIndex(b => b.isbn === isbn);
+        const incoming = { isbn, title, authors, ts };
+
+        if (idx >= 0){
+          // 既存データに対して空欄は保持、値があれば上書き。tsは新旧を比較し新しい方を採用。
+          const existing = list[idx];
+          const merged = {
+            isbn,
+            title: incoming.title || existing.title || "",
+            authors: (incoming.authors && incoming.authors.length ? incoming.authors : existing.authors) || [],
+            ts: Math.max(Number(existing.ts||0), Number(incoming.ts||0))
+          };
+          list.splice(idx,1);
+          list.unshift(merged);
+          updatedCount++;
+        } else {
+          list.unshift(incoming);
+          newCount++;
+        }
+      }
+
+      // 並び替え（最新が上）
+      list.sort((a,b)=> (b.ts||0) - (a.ts||0));
+      saveBooks(list);
+      renderList();
+      toast(`CSV取込完了：新規 ${newCount} 件 / 更新 ${updatedCount} 件`, "ok");
     }
 
     // --- 初期化 ---
@@ -357,7 +498,24 @@
       $("#btn-start").addEventListener("click", startCamera);
       $("#btn-stop").addEventListener("click", stopCamera);
 
-      // ページ離脱時はカメラ停止（モバイルでの負荷対策）
+      $("#btn-export").addEventListener("click", downloadCSV);
+      $("#csv-file").addEventListener("change", (e)=>{
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            importCSVText(String(reader.result || ""));
+          } catch (err){
+            console.error(err);
+            toast("CSVの読み込みに失敗しました。", "error");
+          } finally {
+            e.target.value = ""; // 同じファイルの再選択を許可
+          }
+        };
+        reader.readAsText(file, "utf-8");
+      });
+
       window.addEventListener("pagehide", stopCamera);
       window.addEventListener("beforeunload", stopCamera);
     });
